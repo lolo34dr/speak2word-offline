@@ -1,7 +1,12 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
+    time::{Duration, Instant},
 };
 
 use chrono::Local;
@@ -33,10 +38,24 @@ struct TranscriptSegment {
     speaker: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct SessionResult {
     audio_path: String,
     docx_path: String,
+}
+
+#[derive(Clone, Serialize)]
+struct MicrophoneInfo {
+    id: String,
+    name: String,
+    is_default: bool,
+}
+
+#[derive(Serialize)]
+struct MicrophoneMeter {
+    rms: f32,
+    peak: f32,
+    waveform: Vec<f32>,
 }
 
 enum AudioMessage {
@@ -54,11 +73,13 @@ struct ActiveSession {
     capture_worker: thread::JoinHandle<Result<(), String>>,
     sender: mpsc::Sender<AudioMessage>,
     worker: thread::JoinHandle<Result<SessionResult, String>>,
+    result: SessionResult,
 }
 
 #[derive(Default)]
 struct AppState {
     active: Mutex<Option<ActiveSession>>,
+    finalizing: Arc<AtomicBool>,
     whisper: Mutex<Option<Arc<WhisperContext>>>,
 }
 
@@ -331,14 +352,103 @@ fn downsample<T>(
     output
 }
 
+#[tauri::command]
+fn list_microphones() -> Result<Vec<MicrophoneInfo>, String> {
+    let host = cpal::default_host();
+    let devices = host
+        .input_devices()
+        .map_err(|error| format!("Impossible de lister les microphones : {error}"))?
+        .collect::<Vec<_>>();
+    let default_name = host
+        .default_input_device()
+        .and_then(|device| device.name().ok());
+    let default_index = default_name.as_deref().and_then(|name| {
+        devices
+            .iter()
+            .position(|device| device.name().ok().as_deref() == Some(name))
+    });
+
+    Ok(devices
+        .into_iter()
+        .enumerate()
+        .map(|(index, device)| MicrophoneInfo {
+            id: index.to_string(),
+            name: device
+                .name()
+                .unwrap_or_else(|_| format!("Microphone {}", index + 1)),
+            is_default: default_index == Some(index),
+        })
+        .collect())
+}
+
+fn make_microphone_meter(samples: &[f32]) -> MicrophoneMeter {
+    const WAVEFORM_POINTS: usize = 64;
+
+    let mut squared_sum = 0.0f64;
+    let mut peak = 0.0f32;
+    for sample in samples {
+        let value = sample.clamp(-1.0, 1.0);
+        squared_sum += f64::from(value) * f64::from(value);
+        peak = peak.max(value.abs());
+    }
+    let rms = if samples.is_empty() {
+        0.0
+    } else {
+        (squared_sum / samples.len() as f64).sqrt() as f32
+    };
+    let waveform = if samples.is_empty() {
+        vec![0.0; WAVEFORM_POINTS]
+    } else {
+        (0..WAVEFORM_POINTS)
+            .map(|point| {
+                let index = point * samples.len() / WAVEFORM_POINTS;
+                samples[index.min(samples.len() - 1)].clamp(-1.0, 1.0)
+            })
+            .collect()
+    };
+
+    MicrophoneMeter {
+        rms,
+        peak,
+        waveform,
+    }
+}
+
+fn queue_microphone_meter(
+    samples: &[f32],
+    buffered_samples: &mut Vec<f32>,
+    last_sent: &mut Instant,
+    sender: &mpsc::SyncSender<MicrophoneMeter>,
+) {
+    buffered_samples.extend_from_slice(samples);
+    if last_sent.elapsed() < Duration::from_millis(50) {
+        return;
+    }
+
+    let _ = sender.try_send(make_microphone_meter(buffered_samples));
+    buffered_samples.clear();
+    *last_sent = Instant::now();
+}
+
 fn spawn_capture_stream(
     sender: mpsc::Sender<AudioMessage>,
+    meter_sender: mpsc::SyncSender<MicrophoneMeter>,
     app: AppHandle,
+    microphone_id: String,
 ) -> Result<Stream, String> {
     let host = cpal::default_host();
+    let device_index = microphone_id
+        .parse::<usize>()
+        .map_err(|_| "Microphone invalide. Actualisez la liste des périphériques.".to_string())?;
     let device = host
-        .default_input_device()
-        .ok_or_else(|| "Aucun microphone n’est disponible sur cet ordinateur.".to_string())?;
+        .input_devices()
+        .map_err(|error| format!("Impossible de lister les microphones : {error}"))?
+        .enumerate()
+        .find_map(|(index, device)| (index == device_index).then_some(device))
+        .ok_or_else(|| {
+            "Le microphone choisi n’est plus disponible. Actualisez la liste des périphériques."
+                .to_string()
+        })?;
     let supported = device
         .default_input_config()
         .map_err(|error| format!("Impossible d’ouvrir le microphone : {error}"))?;
@@ -356,6 +466,9 @@ fn spawn_capture_stream(
             let mut phase = 0;
             let mut average_sum = 0.0;
             let mut average_count = 0;
+            let meter_sender = meter_sender.clone();
+            let mut meter_samples = Vec::with_capacity(SAMPLE_RATE as usize / 10);
+            let mut last_meter_emit = Instant::now();
             device.build_input_stream(
                 &config,
                 move |data: &[f32], _| {
@@ -369,6 +482,12 @@ fn spawn_capture_stream(
                         |x| *x,
                     );
                     if !samples.is_empty() {
+                        queue_microphone_meter(
+                            &samples,
+                            &mut meter_samples,
+                            &mut last_meter_emit,
+                            &meter_sender,
+                        );
                         let _ = sender.send(AudioMessage::Samples(samples));
                     }
                 },
@@ -380,6 +499,9 @@ fn spawn_capture_stream(
             let mut phase = 0;
             let mut average_sum = 0.0;
             let mut average_count = 0;
+            let meter_sender = meter_sender.clone();
+            let mut meter_samples = Vec::with_capacity(SAMPLE_RATE as usize / 10);
+            let mut last_meter_emit = Instant::now();
             device.build_input_stream(
                 &config,
                 move |data: &[i16], _| {
@@ -393,6 +515,12 @@ fn spawn_capture_stream(
                         |x| *x as f32 / 32768.0,
                     );
                     if !samples.is_empty() {
+                        queue_microphone_meter(
+                            &samples,
+                            &mut meter_samples,
+                            &mut last_meter_emit,
+                            &meter_sender,
+                        );
                         let _ = sender.send(AudioMessage::Samples(samples));
                     }
                 },
@@ -404,6 +532,9 @@ fn spawn_capture_stream(
             let mut phase = 0;
             let mut average_sum = 0.0;
             let mut average_count = 0;
+            let meter_sender = meter_sender.clone();
+            let mut meter_samples = Vec::with_capacity(SAMPLE_RATE as usize / 10);
+            let mut last_meter_emit = Instant::now();
             device.build_input_stream(
                 &config,
                 move |data: &[u16], _| {
@@ -417,6 +548,12 @@ fn spawn_capture_stream(
                         |x| *x as f32 / 32768.0 - 1.0,
                     );
                     if !samples.is_empty() {
+                        queue_microphone_meter(
+                            &samples,
+                            &mut meter_samples,
+                            &mut last_meter_emit,
+                            &meter_sender,
+                        );
                         let _ = sender.send(AudioMessage::Samples(samples));
                     }
                 },
@@ -439,14 +576,16 @@ fn spawn_capture_stream(
 
 fn spawn_capture_worker(
     sender: mpsc::Sender<AudioMessage>,
+    meter_sender: mpsc::SyncSender<MicrophoneMeter>,
     app: AppHandle,
+    microphone_id: String,
 ) -> Result<(mpsc::Sender<()>, thread::JoinHandle<Result<(), String>>), String> {
     let (stop_sender, stop_receiver) = mpsc::channel();
     let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
     let worker = thread::Builder::new()
         .name("speak2word-microphone-stream".into())
         .spawn(move || {
-            let stream = match spawn_capture_stream(sender, app) {
+            let stream = match spawn_capture_stream(sender, meter_sender, app, microphone_id) {
                 Ok(stream) => stream,
                 Err(error) => {
                     let _ = ready_sender.send(Err(error.clone()));
@@ -612,32 +751,75 @@ fn run_audio_worker(
 }
 
 #[tauri::command]
-fn start_recording(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+fn start_recording(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    microphone_id: String,
+) -> Result<(), String> {
     let mut active = state.active.lock().map_err(|_| "État audio indisponible")?;
     if active.is_some() {
         return Err("Un enregistrement est déjà en cours.".into());
     }
+    if state.finalizing.load(Ordering::Acquire) {
+        return Err("La session précédente est encore en cours de finalisation.".into());
+    }
     let context = load_whisper(&app, &state)?;
     let root = session_dir(&app)?;
+    let result = SessionResult {
+        audio_path: root
+            .join("enregistrement.wav")
+            .to_string_lossy()
+            .into_owned(),
+        docx_path: root
+            .join("transcription.docx")
+            .to_string_lossy()
+            .into_owned(),
+    };
     let (sender, receiver) = mpsc::channel();
+    let (meter_sender, meter_receiver) = mpsc::sync_channel(1);
+    let meter_app = app.clone();
+    thread::Builder::new()
+        .name("speak2word-microphone-meter".into())
+        .spawn(move || {
+            while let Ok(meter) = meter_receiver.recv() {
+                let _ = meter_app.emit("microphone-meter", meter);
+            }
+        })
+        .map_err(|error| error.to_string())?;
+
     let worker_app = app.clone();
+    let finalizing = Arc::clone(&state.finalizing);
     let worker = thread::Builder::new()
         .name("speak2word-audio-worker".into())
-        .spawn(move || run_audio_worker(receiver, worker_app, context, root))
+        .spawn(move || {
+            let outcome = run_audio_worker(receiver, worker_app.clone(), context, root);
+            match &outcome {
+                Ok(result) => {
+                    let _ = worker_app.emit("session-finalized", result.clone());
+                }
+                Err(error) => {
+                    let _ = worker_app.emit("session-finalization-error", error.clone());
+                }
+            }
+            finalizing.store(false, Ordering::Release);
+            outcome
+        })
         .map_err(|error| error.to_string())?;
-    let (capture_stop, capture_worker) = match spawn_capture_worker(sender.clone(), app.clone()) {
-        Ok(capture) => capture,
-        Err(error) => {
-            let _ = sender.send(AudioMessage::Stop);
-            let _ = worker.join();
-            return Err(error);
-        }
-    };
+    let (capture_stop, capture_worker) =
+        match spawn_capture_worker(sender.clone(), meter_sender, app.clone(), microphone_id) {
+            Ok(capture) => capture,
+            Err(error) => {
+                let _ = sender.send(AudioMessage::Stop);
+                let _ = worker.join();
+                return Err(error);
+            }
+        };
     *active = Some(ActiveSession {
         capture_stop,
         capture_worker,
         sender,
         worker,
+        result,
     });
     let _ = app.emit("recording-started", ());
     Ok(())
@@ -651,22 +833,35 @@ fn stop_recording(state: State<'_, AppState>, app: AppHandle) -> Result<SessionR
         .map_err(|_| "État audio indisponible")?
         .take()
         .ok_or_else(|| "Aucun enregistrement n’est en cours.".to_string())?;
-    active
-        .capture_stop
-        .send(())
-        .map_err(|error| error.to_string())?;
-    active
-        .capture_worker
-        .join()
-        .map_err(|_| "Le flux du microphone s’est arrêté de manière inattendue.".to_string())??;
-    active
-        .sender
-        .send(AudioMessage::Stop)
-        .map_err(|error| error.to_string())?;
-    let result = active
-        .worker
-        .join()
-        .map_err(|_| "Le traitement audio s’est arrêté de manière inattendue.".to_string())??;
+    state.finalizing.store(true, Ordering::Release);
+    let ActiveSession {
+        capture_stop,
+        capture_worker,
+        sender,
+        worker,
+        result,
+    } = active;
+
+    if capture_stop.send(()).is_err() {
+        state.finalizing.store(false, Ordering::Release);
+        return Err("Impossible d’arrêter le flux du microphone.".into());
+    }
+    match capture_worker.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            state.finalizing.store(false, Ordering::Release);
+            return Err(error);
+        }
+        Err(_) => {
+            state.finalizing.store(false, Ordering::Release);
+            return Err("Le flux du microphone s’est arrêté de manière inattendue.".into());
+        }
+    }
+    if sender.send(AudioMessage::Stop).is_err() {
+        state.finalizing.store(false, Ordering::Release);
+        return Err("Le traitement audio s’est déjà arrêté.".into());
+    }
+    drop(worker);
     let _ = app.emit("recording-stopped", ());
     Ok(result)
 }
@@ -685,6 +880,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
+            list_microphones,
             start_recording,
             stop_recording,
             export_docx

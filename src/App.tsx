@@ -9,43 +9,135 @@ import "./App.css";
 type Segment = { id: string; start: number; end: number; text: string; speaker: string };
 type LivePayload = { start: number; end: number; text: string; speaker?: string };
 type SessionResult = { audio_path: string; docx_path: string };
+type Microphone = { id: string; name: string; is_default: boolean };
+type MicrophoneMeter = { rms: number; peak: number; waveform: number[] };
 
 const fmt = (seconds: number) => {
-  const s = Math.max(0, Math.floor(seconds));
-  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  const value = Math.max(0, Math.floor(seconds));
+  return `${String(Math.floor(value / 60)).padStart(2, "0")}:${String(value % 60).padStart(2, "0")}`;
 };
+
+function MicrophoneScope({ active }: { active: boolean }) {
+  const [trace, setTrace] = useState<number[]>(() => Array(256).fill(0));
+  const [level, setLevel] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void listen<MicrophoneMeter>("microphone-meter", ({ payload }) => {
+      const incoming = payload.waveform;
+      setTrace((current) => [...current.slice(incoming.length), ...incoming].slice(-256));
+      setLevel(payload.rms);
+    }).then((stop) => {
+      if (cancelled) stop();
+      else unlisten = stop;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!active) {
+      setLevel(0);
+      setTrace(Array(256).fill(0));
+    }
+  }, [active]);
+
+  const points = trace
+    .map((sample, index) => `${(index / (trace.length - 1)) * 100},${50 - sample * 38}`)
+    .join(" ");
+  const levelWidth = Math.min(100, Math.round(level * 400));
+
+  return (
+    <section className={`audio-scope ${active ? "active" : ""}`} aria-label="Signal réel du microphone">
+      <div className="scope-heading">
+        <div className="scope-title">
+          <span className="scope-indicator" />
+          <span>{active ? "SIGNAL MICRO EN DIRECT" : "VISUALISATION MICRO"}</span>
+        </div>
+        <strong>{active ? `${Math.round(level * 100)} %` : "PRÊT"}</strong>
+      </div>
+      <svg className="scope-graph" viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="Forme d’onde mesurée sur le microphone">
+        <path className="scope-grid" d="M0 25H100 M0 50H100 M0 75H100 M25 0V100 M50 0V100 M75 0V100" />
+        <polygon className="scope-fill" points={`0,50 ${points} 100,50`} />
+        <polyline className="scope-wave" points={points} />
+      </svg>
+      <div className="scope-level" aria-label={`Niveau moyen ${levelWidth} pour cent`}>
+        <span style={{ width: `${levelWidth}%` }} />
+      </div>
+      <div className="scope-caption"><span>Faible</span><span>Niveau sonore entrant</span><span>Fort</span></div>
+    </section>
+  );
+}
 
 export default function App() {
   const [recording, setRecording] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [finalizing, setFinalizing] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [segments, setSegments] = useState<Segment[]>([]);
   const [status, setStatus] = useState("Prêt à enregistrer");
   const [notice, setNotice] = useState("");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [microphones, setMicrophones] = useState<Microphone[]>([]);
+  const [selectedMicrophone, setSelectedMicrophone] = useState("");
+  const [microphonesLoading, setMicrophonesLoading] = useState(true);
+  const [refreshingMicrophones, setRefreshingMicrophones] = useState(false);
 
   useEffect(() => {
     if (!recording) return;
-    const timer = window.setInterval(() => setElapsed((n) => n + 1), 1000);
+    const timer = window.setInterval(() => setElapsed((value) => value + 1), 1000);
     return () => window.clearInterval(timer);
   }, [recording]);
 
   useEffect(() => {
+    let cancelled = false;
     const cleanup: Array<() => void> = [];
-    listen<LivePayload>("transcript-update", (event) => {
-      const item = event.payload;
+    const subscribe = async <T,>(event: string, handler: (payload: T) => void) => {
+      const unlisten = await listen<T>(event, ({ payload }) => handler(payload));
+      if (cancelled) unlisten();
+      else cleanup.push(unlisten);
+    };
+
+    void subscribe<LivePayload>("transcript-update", (item) => {
       setSegments((existing) => [
         ...existing,
         { id: crypto.randomUUID(), start: item.start, end: item.end, text: item.text, speaker: item.speaker ?? "Locuteur 1" },
       ]);
       setStatus("Transcription en direct");
-    }).then((fn) => cleanup.push(fn));
-    listen<Segment[]>("transcript-finalized", (event) => setSegments(event.payload)).then((fn) => cleanup.push(fn));
-    listen<string>("diarization-warning", (event) => setNotice(`Transcription terminée ; distinction des voix indisponible : ${event.payload}`)).then((fn) => cleanup.push(fn));
-    listen<string>("recording-error", (event) => setNotice(`Erreur microphone : ${event.payload}`)).then((fn) => cleanup.push(fn));
-    listen("transcription-lagging", () => setStatus("Le micro continue ; transcription en rattrapage")).then((fn) => cleanup.push(fn));
-    listen("transcription-catching-up", () => setStatus("Rattrapage des passages en attente…")).then((fn) => cleanup.push(fn));
-    return () => cleanup.forEach((fn) => fn());
+    });
+    void subscribe<Segment[]>("transcript-finalized", (items) => setSegments(items));
+    void subscribe<string>("diarization-warning", (error) => {
+      setNotice(`Transcription terminée ; distinction des voix indisponible : ${error}`);
+    });
+    void subscribe<string>("recording-error", (error) => {
+      setRecording(false);
+      setStatus("Le microphone s’est arrêté");
+      setNotice(`Erreur microphone : ${error}`);
+    });
+    void subscribe("transcription-lagging", () => setStatus("Enregistrement maintenu · transcription en rattrapage"));
+    void subscribe("transcription-catching-up", () => setStatus("Rattrapage des passages en attente…"));
+    void subscribe<SessionResult>("session-finalized", (result) => {
+      setFinalizing(false);
+      setStatus("Session enregistrée");
+      setNotice(`Audio : ${result.audio_path} · Document Word : ${result.docx_path}`);
+    });
+    void subscribe<string>("session-finalization-error", (error) => {
+      setFinalizing(false);
+      setStatus("La session n’a pas pu être finalisée");
+      setNotice(error);
+    });
+
+    return () => {
+      cancelled = true;
+      cleanup.forEach((unlisten) => unlisten());
+    };
+  }, []);
+
+  useEffect(() => {
+    void refreshMicrophones();
   }, []);
 
   useEffect(() => {
@@ -71,36 +163,62 @@ export default function App() {
     return () => { active = false; };
   }, []);
 
-  const speakers = useMemo(() => new Set(segments.map((s) => s.speaker)).size, [segments]);
+  const speakerCount = useMemo(() => new Set(segments.map((segment) => segment.speaker)).size, [segments]);
+
+  async function refreshMicrophones() {
+    setRefreshingMicrophones(true);
+    try {
+      const devices = await invoke<Microphone[]>("list_microphones");
+      setMicrophones(devices);
+      setSelectedMicrophone((current) => {
+        if (devices.some((device) => device.id === current)) return current;
+        return devices.find((device) => device.is_default)?.id ?? devices[0]?.id ?? "";
+      });
+      if (!devices.length) setNotice("Aucun microphone d’entrée n’a été détecté.");
+      else setNotice("");
+    } catch (error) {
+      setMicrophones([]);
+      setSelectedMicrophone("");
+      setNotice(`Impossible de lister les microphones : ${String(error)}`);
+    } finally {
+      setMicrophonesLoading(false);
+      setRefreshingMicrophones(false);
+    }
+  }
 
   async function start() {
+    if (!selectedMicrophone) {
+      setNotice("Choisissez un microphone avant de démarrer.");
+      return;
+    }
+    setStarting(true);
     setNotice("");
     setSegments([]);
     setElapsed(0);
+    setStatus("Ouverture du microphone et chargement du modèle…");
     try {
-      await invoke("start_recording");
+      await invoke("start_recording", { microphoneId: selectedMicrophone });
       setRecording(true);
       setStatus("Enregistrement et transcription en cours");
     } catch (error) {
-      setNotice(String(error));
       setStatus("Impossible de démarrer");
+      setNotice(String(error));
+    } finally {
+      setStarting(false);
     }
   }
 
   async function stop() {
-    setBusy(true);
     setRecording(false);
-    setStatus("Finalisation de la transcription et du document…");
+    setFinalizing(true);
+    setStatus("Micro arrêté · finalisation en arrière-plan");
+    setNotice("La transcription et le document sont en cours de finalisation. L’application reste disponible.");
     try {
-      const result = await invoke<SessionResult>("stop_recording");
-      setStatus("Session enregistrée");
-      setNotice(`Audio : ${result.audio_path} · Document Word : ${result.docx_path}`);
-      console.info("Session files", result.audio_path, result.docx_path);
+      await invoke<SessionResult>("stop_recording");
     } catch (error) {
-      setStatus("La session n’a pas pu être finalisée");
+      setFinalizing(false);
+      setStatus("La session n’a pas pu être arrêtée");
       setNotice(String(error));
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -140,18 +258,30 @@ export default function App() {
   }
 
   function editSegment(id: string, text: string) {
-    setSegments((all) => all.map((s) => (s.id === id ? { ...s, text } : s)));
+    setSegments((all) => all.map((segment) => (segment.id === id ? { ...segment, text } : segment)));
   }
 
   function renameSpeaker(oldName: string, newName: string) {
-    setSegments((all) => all.map((s) => (s.speaker === oldName ? { ...s, speaker: newName } : s)));
+    setSegments((all) => all.map((segment) => (
+      segment.speaker === oldName ? { ...segment, speaker: newName } : segment
+    )));
   }
+
+  const controlsDisabled = recording || starting || finalizing;
 
   return (
     <main className="app-shell">
       <header className="topbar">
-        <div className="brand"><div className="brand-mark">s<span>2</span>w</div><div><strong>Speak2Word</strong><small>La parole, en texte.</small></div></div>
-        <div className="header-actions"><button className="update-button" onClick={checkForUpdates} disabled={checkingUpdate}>{checkingUpdate ? "Vérification…" : "Mise à jour"}</button><div className="local-badge"><span className="shield">✓</span> Traitement local <i /></div></div>
+        <div className="brand">
+          <img className="brand-logo" src="/speak2word-logo.svg" alt="" />
+          <div className="brand-copy"><strong>Speak2Word</strong><small>La parole, en texte.</small></div>
+        </div>
+        <div className="header-actions">
+          <button className="update-button" onClick={checkForUpdates} disabled={checkingUpdate}>
+            {checkingUpdate ? "Vérification…" : "Mise à jour"}
+          </button>
+          <div className="local-badge"><span className="shield">✓</span> Traitement local <i /></div>
+        </div>
       </header>
 
       <section className="intro">
@@ -167,31 +297,142 @@ export default function App() {
 
       <section className="workspace">
         <aside className="record-card">
-          <div className="card-heading"><div><span className="eyebrow">CAPTURE AUDIO</span><h2>Enregistrement</h2></div><div className={`live-pill ${recording ? "active" : ""}`}><i />{recording ? "EN DIRECT" : "PRÊT"}</div></div>
+          <div className="card-heading">
+            <div><span className="eyebrow">CAPTURE AUDIO</span><h2>Enregistrement</h2></div>
+            <div className={`live-pill ${recording ? "active" : finalizing ? "processing" : ""}`}>
+              <i />{recording ? "EN DIRECT" : finalizing ? "FINALISATION" : "PRÊT"}
+            </div>
+          </div>
 
-          <div className={`record-orb ${recording ? "recording" : ""}`}><div className="orb-inner"><span className="mic-icon">⌁</span></div><div className="orb-ring" /></div>
-          <div className="timer">{fmt(elapsed)}</div>
-          <div className="record-status">{status}</div>
-          <div className="waveform" aria-hidden="true">{Array.from({ length: 42 }, (_, i) => <span key={i} style={{ "--h": `${18 + ((i * 37 + 13) % 70)}%` } as React.CSSProperties} />)}</div>
+          <div className="microphone-picker">
+            <label htmlFor="microphone-select">Microphone d’entrée</label>
+            <div className="microphone-picker-row">
+              <select
+                id="microphone-select"
+                value={selectedMicrophone}
+                onChange={(event) => setSelectedMicrophone(event.target.value)}
+                disabled={controlsDisabled || microphonesLoading || microphones.length === 0}
+              >
+                {microphones.length === 0
+                  ? <option value="">{microphonesLoading ? "Recherche des microphones…" : "Aucun microphone détecté"}</option>
+                  : microphones.map((microphone) => (
+                    <option key={microphone.id} value={microphone.id}>
+                      {microphone.name}{microphone.is_default ? " · par défaut" : ""}
+                    </option>
+                  ))}
+              </select>
+              <button
+                className="refresh-microphones"
+                type="button"
+                onClick={refreshMicrophones}
+                disabled={controlsDisabled || refreshingMicrophones}
+                aria-label="Actualiser la liste des microphones"
+                title="Actualiser la liste"
+              >
+                {refreshingMicrophones ? "…" : "↻"}
+              </button>
+            </div>
+          </div>
+
+          <MicrophoneScope active={recording} />
+
+          <div className="record-summary">
+            <div className={`record-orb ${recording ? "recording" : ""}`} aria-hidden="true">
+              <div className="orb-inner"><span className="mic-icon">⌁</span></div><div className="orb-ring" />
+            </div>
+            <div className="record-readout">
+              <div className="timer">{fmt(elapsed)}</div>
+              <div className="record-status">{status}</div>
+            </div>
+          </div>
 
           <div className="record-actions">
-            {!recording ? <button className="primary-button" onClick={start} disabled={busy}><span className="record-dot" />{busy ? "Patientez…" : "Démarrer"}</button> : <button className="stop-button" onClick={stop} disabled={busy}><span className="stop-square" />{busy ? "Finalisation…" : "Terminer"}</button>}
+            {recording ? (
+              <button className="stop-button" onClick={stop}>
+                <span className="stop-square" />Terminer l’enregistrement
+              </button>
+            ) : (
+              <button
+                className="primary-button"
+                onClick={start}
+                disabled={starting || finalizing || microphonesLoading || !selectedMicrophone}
+              >
+                <span className={finalizing ? "loading-ring" : "record-dot"} />
+                {starting ? "Préparation…" : finalizing ? "Finalisation…" : "Démarrer"}
+              </button>
+            )}
           </div>
-          <div className="privacy-note"><span>▣</span> Audio enregistré sur cet appareil</div>
+          <div className="privacy-note"><span>●</span> Audio enregistré sur cet appareil</div>
 
-          <div className="session-stats"><div><small>DURÉE</small><b>{fmt(elapsed)}</b></div><div><small>SEGMENTS</small><b>{segments.length}</b></div><div><small>VOIX</small><b>{speakers || "—"}</b></div></div>
+          <div className="session-stats">
+            <div><small>DURÉE</small><b>{fmt(elapsed)}</b></div>
+            <div><small>SEGMENTS</small><b>{segments.length}</b></div>
+            <div><small>VOIX</small><b>{speakerCount || "—"}</b></div>
+          </div>
         </aside>
 
         <section className="transcript-card">
-          <div className="transcript-header"><div><span className="eyebrow">VOTRE SESSION</span><h2>Transcription</h2></div><div className="transcript-tools"><span className={`sync-state ${recording ? "syncing" : ""}`}><i />{recording ? "Écoute active" : "Sauvegarde locale"}</span><button className="export-button" onClick={exportDocx} disabled={!segments.length}>↧ <span>Exporter Word</span></button></div></div>
-          <div className="transcript-body">
-            {segments.length === 0 ? <div className="empty-state"><div className="empty-icon">✳</div><h3>Votre transcription apparaîtra ici</h3><p>Appuyez sur <b>Démarrer</b> et parlez normalement.<br />Les mots s’afficheront au fil de l’enregistrement.</p><div className="empty-rule"><span /> TRANSCRIPTION LOCALE <span /></div></div> : <div className="segments">{segments.map((segment) => <article className="segment" key={segment.id}><div className="segment-meta"><input className="speaker-tag" aria-label="Nom du locuteur" value={segment.speaker} disabled={recording || busy} onChange={(e) => renameSpeaker(segment.speaker, e.target.value)} /><time>{fmt(segment.start)}</time></div><textarea aria-label={`Texte de ${segment.speaker}`} value={segment.text} disabled={recording || busy} onChange={(e) => editSegment(segment.id, e.target.value)} rows={Math.min(4, Math.max(1, Math.ceil(segment.text.length / 72)))} /></article>)}{recording && <div className="partial-line"><span className="caret" /> écoute en cours…</div>}</div>}
+          <div className="transcript-header">
+            <div><span className="eyebrow">VOTRE SESSION</span><h2>Transcription</h2></div>
+            <div className="transcript-tools">
+              <span className={`sync-state ${recording ? "syncing" : finalizing ? "processing" : ""}`}>
+                <i />{recording ? "Écoute active" : finalizing ? "Traitement en arrière-plan" : "Sauvegarde locale"}
+              </span>
+              <button className="export-button" onClick={exportDocx} disabled={!segments.length || controlsDisabled}>
+                ↧ <span>Exporter Word</span>
+              </button>
+            </div>
           </div>
-          <footer className="transcript-footer"><span><i className="lock-icon">●</i> Aucun envoi vers Internet</span><span>{segments.length} prise{segments.length > 1 ? "s" : ""} de parole</span></footer>
+          <div className="transcript-body">
+            {segments.length === 0 ? (
+              <div className="empty-state">
+                <div className="empty-icon">✳</div>
+                <h3>{finalizing ? "La session se termine" : "Votre transcription apparaîtra ici"}</h3>
+                <p>
+                  {finalizing
+                    ? "Le micro est arrêté. Les derniers passages et le document sont traités en arrière-plan."
+                    : <>Appuyez sur <b>Démarrer</b> et parlez normalement.<br />Les mots s’afficheront par blocs pendant la captation.</>}
+                </p>
+                <div className="empty-rule"><span /> TRANSCRIPTION LOCALE <span /></div>
+              </div>
+            ) : (
+              <div className="segments">
+                {segments.map((segment) => (
+                  <article className="segment" key={segment.id}>
+                    <div className="segment-meta">
+                      <input
+                        className="speaker-tag"
+                        aria-label="Nom du locuteur"
+                        value={segment.speaker}
+                        disabled={controlsDisabled}
+                        onChange={(event) => renameSpeaker(segment.speaker, event.target.value)}
+                      />
+                      <time>{fmt(segment.start)}</time>
+                    </div>
+                    <textarea
+                      aria-label={`Texte de ${segment.speaker}`}
+                      value={segment.text}
+                      disabled={controlsDisabled}
+                      onChange={(event) => editSegment(segment.id, event.target.value)}
+                      rows={Math.min(4, Math.max(1, Math.ceil(segment.text.length / 72)))}
+                    />
+                  </article>
+                ))}
+                {recording && <div className="partial-line"><span className="caret" /> écoute en cours…</div>}
+              </div>
+            )}
+          </div>
+          <footer className="transcript-footer">
+            <span><i className="lock-icon">●</i> Aucun envoi vers Internet</span>
+            <span>{segments.length} prise{segments.length > 1 ? "s" : ""} de parole</span>
+          </footer>
         </section>
       </section>
 
-      <footer className="app-footer"><span>Speak2Word <b>0.1.0</b></span><span>Conçu pour fonctionner hors ligne <i /></span></footer>
+      <footer className="app-footer">
+        <span>Speak2Word <b>0.1.0</b></span>
+        <span>Conçu pour fonctionner hors ligne <i /></span>
+      </footer>
     </main>
   );
 }
