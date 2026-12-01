@@ -23,4 +23,26 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - run: npm ci
       - run: npm run build
-      - run: cargo check --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+      - name: Check Windows Rust build
+        shell: pwsh
+        run: |
+          $logPath = Join-Path $env:RUNNER_TEMP "cargo-check.log"
+          cargo check --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --color never 2>&1 | Tee-Object -FilePath $logPath
+          $exitCode = $LASTEXITCODE
+          if ($exitCode -ne 0) {
+            $lines = Get-Content $logPath
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match '^\s*error(?:\[.*?\])?:') {
+                $detail = @($lines[$i])
+                $j = $i + 1
+                while ($j -lt $lines.Count -and $lines[$j] -notmatch '^\s*error(?:\[.*?\])?:' -and $lines[$j] -notmatch '^warning:') {
+                  $detail += $lines[$j]
+                  $j++
+                }
+                $message = [string]::Join("`n", $detail)
+                $message = $message.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+                Write-Output "::error title=Cargo diagnostic::$message"
+              }
+            }
+            exit $exitCode
+          }
