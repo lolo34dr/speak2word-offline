@@ -1,0 +1,649 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+};
+
+use chrono::Local;
+use cpal::{
+    SampleFormat, Stream, StreamConfig,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
+};
+use docx_rs::{Docx, Paragraph, Run};
+use hound::{WavSpec, WavWriter};
+use serde::{Deserialize, Serialize};
+use sherpa_onnx::{
+    FastClusteringConfig, OfflineSpeakerDiarization, OfflineSpeakerDiarizationConfig,
+    OfflineSpeakerSegmentationModelConfig, OfflineSpeakerSegmentationPyannoteModelConfig,
+    SpeakerEmbeddingExtractorConfig,
+};
+use tauri::{AppHandle, Emitter, Manager, State};
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+
+const SAMPLE_RATE: u32 = 16_000;
+const LIVE_CHUNK_SECONDS: usize = 6;
+const LIVE_CHUNK_SAMPLES: usize = SAMPLE_RATE as usize * LIVE_CHUNK_SECONDS;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TranscriptSegment {
+    id: String,
+    start: f64,
+    end: f64,
+    text: String,
+    speaker: String,
+}
+
+#[derive(Serialize)]
+struct SessionResult {
+    audio_path: String,
+    docx_path: String,
+}
+
+enum AudioMessage {
+    Samples(Vec<f32>),
+    Stop,
+}
+
+enum TranscriptMessage {
+    Chunk { offset: usize, samples: Vec<f32> },
+    Stop,
+}
+
+struct ActiveSession {
+    stream: Stream,
+    sender: mpsc::Sender<AudioMessage>,
+    worker: thread::JoinHandle<Result<SessionResult, String>>,
+}
+
+#[derive(Default)]
+struct AppState {
+    active: Mutex<Option<ActiveSession>>,
+    whisper: Mutex<Option<Arc<WhisperContext>>>,
+}
+
+fn whisper_model_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let relative = Path::new("models").join("ggml-base-q5_1.bin");
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        let bundled = resource_dir.join(&relative);
+        if bundled.is_file() {
+            return Ok(bundled);
+        }
+    }
+    let project_model = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(&relative);
+    if project_model.is_file() {
+        return Ok(project_model);
+    }
+    Err("Le modèle français hors ligne est absent. Réinstallez Speak2Word ou vérifiez son installation.".into())
+}
+
+fn load_whisper(app: &AppHandle, state: &AppState) -> Result<Arc<WhisperContext>, String> {
+    let mut slot = state
+        .whisper
+        .lock()
+        .map_err(|_| "État audio indisponible")?;
+    if let Some(context) = slot.as_ref() {
+        return Ok(Arc::clone(context));
+    }
+    let model = whisper_model_path(app)?;
+    let context = WhisperContext::new_with_params(model, WhisperContextParameters::default())
+        .map_err(|error| format!("Impossible de charger le modèle local : {error}"))?;
+    let context = Arc::new(context);
+    *slot = Some(Arc::clone(&context));
+    Ok(context)
+}
+
+fn transcribe(
+    context: &WhisperContext,
+    samples: &[f32],
+    offset_samples: usize,
+) -> Result<Vec<TranscriptSegment>, String> {
+    if samples.len() < SAMPLE_RATE as usize / 2 {
+        return Ok(Vec::new());
+    }
+    let mut state = context
+        .create_state()
+        .map_err(|error| format!("Erreur de préparation du moteur : {error}"))?;
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    params.set_language(Some("fr"));
+    params.set_n_threads(2);
+    params.set_no_context(true);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    params.set_single_segment(false);
+    state
+        .full(params, samples)
+        .map_err(|error| format!("Erreur pendant la transcription : {error}"))?;
+
+    let offset = offset_samples as f64 / SAMPLE_RATE as f64;
+    Ok(state
+        .as_iter()
+        .filter_map(|segment| {
+            let text = segment.to_str().ok()?.trim().to_owned();
+            if text.is_empty() {
+                return None;
+            }
+            Some(TranscriptSegment {
+                id: uuid::Uuid::new_v4().to_string(),
+                start: offset + segment.start_timestamp() as f64 / 100.0,
+                end: offset + segment.end_timestamp() as f64 / 100.0,
+                text,
+                speaker: "Locuteur 1".into(),
+            })
+        })
+        .collect())
+}
+
+fn write_docx(path: &Path, segments: &[TranscriptSegment]) -> Result<(), String> {
+    let file = std::fs::File::create(path).map_err(|error| error.to_string())?;
+    let mut document = Docx::new().add_paragraph(
+        Paragraph::new().add_run(
+            Run::new()
+                .add_text("Transcription Speak2Word")
+                .bold()
+                .size(32),
+        ),
+    );
+    document = document.add_paragraph(
+        Paragraph::new().add_run(
+            Run::new()
+                .add_text(format!(
+                    "Créée le {}",
+                    Local::now().format("%d/%m/%Y à %H:%M")
+                ))
+                .size(20),
+        ),
+    );
+    for segment in segments {
+        document = document.add_paragraph(
+            Paragraph::new().add_run(
+                Run::new()
+                    .add_text(format!(
+                        "{} · {}",
+                        format_time(segment.start),
+                        segment.speaker
+                    ))
+                    .bold()
+                    .size(22),
+            ),
+        );
+        document = document.add_paragraph(
+            Paragraph::new().add_run(Run::new().add_text(segment.text.clone()).size(22)),
+        );
+    }
+    document
+        .build()
+        .pack(file)
+        .map_err(|error| format!("Impossible de créer le document Word : {error}"))
+}
+
+fn format_time(seconds: f64) -> String {
+    let value = seconds.max(0.0) as u64;
+    format!("{:02}:{:02}", value / 60, value % 60)
+}
+
+fn diarization_model_path(app: &AppHandle, relative: &str) -> Option<PathBuf> {
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        let bundled = resource_dir.join("models").join(relative);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+    let local = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("models")
+        .join(relative);
+    local.is_file().then_some(local)
+}
+
+fn diarize(
+    app: &AppHandle,
+    audio_path: &Path,
+    transcript: &mut [TranscriptSegment],
+) -> Result<(), String> {
+    let segmentation =
+        diarization_model_path(app, "sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx")
+            .ok_or_else(|| "Modèle de segmentation des locuteurs absent.".to_string())?;
+    let embedding = diarization_model_path(
+        app,
+        "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+    )
+    .ok_or_else(|| "Modèle vocal des locuteurs absent.".to_string())?;
+
+    let mut reader = hound::WavReader::open(audio_path).map_err(|error| error.to_string())?;
+    let audio: Vec<f32> = reader
+        .samples::<i16>()
+        .map(|sample| sample.map(|value| value as f32 / i16::MAX as f32))
+        .collect::<Result<_, _>>()
+        .map_err(|error| error.to_string())?;
+
+    let config = OfflineSpeakerDiarizationConfig {
+        segmentation: OfflineSpeakerSegmentationModelConfig {
+            pyannote: OfflineSpeakerSegmentationPyannoteModelConfig {
+                model: Some(segmentation.to_string_lossy().into_owned()),
+                window_shift_ratio: 0.1,
+            },
+            num_threads: 1,
+            ..Default::default()
+        },
+        embedding: SpeakerEmbeddingExtractorConfig {
+            model: Some(embedding.to_string_lossy().into_owned()),
+            num_threads: 1,
+            ..Default::default()
+        },
+        clustering: FastClusteringConfig {
+            num_clusters: -1,
+            threshold: 0.5,
+            compute_confidence: true,
+        },
+        ..Default::default()
+    };
+    let diarizer = OfflineSpeakerDiarization::create(&config)
+        .ok_or_else(|| "Le moteur de diarisation n’a pas pu être initialisé.".to_string())?;
+    let _ = app.emit("diarization-progress", 0.0f32);
+    let result = diarizer
+        .process(&audio)
+        .ok_or_else(|| "La diarisation n’a pas pu traiter l’enregistrement.".to_string())?;
+    let _ = app.emit("diarization-progress", 1.0f32);
+
+    let diarized = result.sort_by_start_time();
+    let mut speaker_order = Vec::<i32>::new();
+    for diarized_segment in &diarized {
+        if !speaker_order.contains(&diarized_segment.speaker) {
+            speaker_order.push(diarized_segment.speaker);
+        }
+    }
+    for segment in transcript.iter_mut() {
+        let mut overlap_by_speaker = std::collections::HashMap::<i32, f64>::new();
+        for turn in &diarized {
+            let overlap =
+                (segment.end.min(turn.end as f64) - segment.start.max(turn.start as f64)).max(0.0);
+            if overlap > 0.0 {
+                *overlap_by_speaker.entry(turn.speaker).or_default() += overlap;
+            }
+        }
+        if let Some((speaker, _)) = overlap_by_speaker
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            let index = speaker_order
+                .iter()
+                .position(|candidate| *candidate == speaker)
+                .unwrap_or(0);
+            segment.speaker = format!("Locuteur {}", index + 1);
+        }
+    }
+    Ok(())
+}
+
+fn session_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let mut root = app
+        .path()
+        .document_dir()
+        .map_err(|error| error.to_string())?;
+    root.push("Speak2Word");
+    root.push("Sessions");
+    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    root.push(format!(
+        "{}_{}",
+        Local::now().format("%Y-%m-%d_%H-%M-%S"),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    Ok(root)
+}
+
+fn downsample<T>(
+    input: &[T],
+    channels: usize,
+    source_rate: u32,
+    phase: &mut u64,
+    average_sum: &mut f32,
+    average_count: &mut usize,
+    convert: impl Fn(&T) -> f32,
+) -> Vec<f32> {
+    let mut output = Vec::with_capacity(input.len() / channels.max(1) / 2);
+    let channels = channels.max(1);
+    if source_rate < SAMPLE_RATE {
+        for frame in input.chunks_exact(channels) {
+            let value =
+                (frame.iter().map(&convert).sum::<f32>() / channels as f32).clamp(-1.0, 1.0);
+            *phase += SAMPLE_RATE as u64;
+            while *phase >= source_rate as u64 {
+                *phase -= source_rate as u64;
+                output.push(value);
+            }
+        }
+        return output;
+    }
+    for frame in input.chunks_exact(channels) {
+        let value = frame.iter().map(&convert).sum::<f32>() / channels as f32;
+        *average_sum += value;
+        *average_count += 1;
+        *phase += SAMPLE_RATE as u64;
+        while *phase >= source_rate as u64 {
+            *phase -= source_rate as u64;
+            output.push((*average_sum / *average_count as f32).clamp(-1.0, 1.0));
+            *average_sum = 0.0;
+            *average_count = 0;
+        }
+    }
+    output
+}
+
+fn spawn_capture_stream(
+    sender: mpsc::Sender<AudioMessage>,
+    app: AppHandle,
+) -> Result<Stream, String> {
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| "Aucun microphone n’est disponible sur cet ordinateur.".to_string())?;
+    let supported = device
+        .default_input_config()
+        .map_err(|error| format!("Impossible d’ouvrir le microphone : {error}"))?;
+    let sample_format = supported.sample_format();
+    let config: StreamConfig = supported.into();
+    let channels = config.channels as usize;
+    let source_rate = config.sample_rate.0;
+    let err_app = app.clone();
+    let error_callback = move |error: cpal::StreamError| {
+        let _ = err_app.emit("recording-error", error.to_string());
+    };
+
+    let stream = match sample_format {
+        SampleFormat::F32 => {
+            let mut phase = 0;
+            let mut average_sum = 0.0;
+            let mut average_count = 0;
+            device.build_input_stream(
+                &config,
+                move |data: &[f32], _| {
+                    let samples = downsample(
+                        data,
+                        channels,
+                        source_rate,
+                        &mut phase,
+                        &mut average_sum,
+                        &mut average_count,
+                        |x| *x,
+                    );
+                    if !samples.is_empty() {
+                        let _ = sender.send(AudioMessage::Samples(samples));
+                    }
+                },
+                error_callback,
+                None,
+            )
+        }
+        SampleFormat::I16 => {
+            let mut phase = 0;
+            let mut average_sum = 0.0;
+            let mut average_count = 0;
+            device.build_input_stream(
+                &config,
+                move |data: &[i16], _| {
+                    let samples = downsample(
+                        data,
+                        channels,
+                        source_rate,
+                        &mut phase,
+                        &mut average_sum,
+                        &mut average_count,
+                        |x| *x as f32 / 32768.0,
+                    );
+                    if !samples.is_empty() {
+                        let _ = sender.send(AudioMessage::Samples(samples));
+                    }
+                },
+                error_callback,
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let mut phase = 0;
+            let mut average_sum = 0.0;
+            let mut average_count = 0;
+            device.build_input_stream(
+                &config,
+                move |data: &[u16], _| {
+                    let samples = downsample(
+                        data,
+                        channels,
+                        source_rate,
+                        &mut phase,
+                        &mut average_sum,
+                        &mut average_count,
+                        |x| *x as f32 / 32768.0 - 1.0,
+                    );
+                    if !samples.is_empty() {
+                        let _ = sender.send(AudioMessage::Samples(samples));
+                    }
+                },
+                error_callback,
+                None,
+            )
+        }
+        format => {
+            return Err(format!(
+                "Format de microphone non pris en charge : {format:?}"
+            ));
+        }
+    }
+    .map_err(|error| format!("Impossible de démarrer le microphone : {error}"))?;
+    stream
+        .play()
+        .map_err(|error| format!("Impossible d’activer le microphone : {error}"))?;
+    Ok(stream)
+}
+
+fn run_audio_worker(
+    receiver: mpsc::Receiver<AudioMessage>,
+    app: AppHandle,
+    context: Arc<WhisperContext>,
+    root: PathBuf,
+) -> Result<SessionResult, String> {
+    let audio_path = root.join("enregistrement.wav");
+    let docx_path = root.join("transcription.docx");
+    let spec = WavSpec {
+        channels: 1,
+        sample_rate: SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = WavWriter::create(&audio_path, spec).map_err(|error| error.to_string())?;
+    let mut pending = Vec::<f32>::new();
+    let mut recorded_samples = 0usize;
+    let mut skipped = Vec::<(usize, usize)>::new();
+    let (transcript_sender, transcript_receiver) = mpsc::sync_channel(2);
+    let transcript_app = app.clone();
+    let transcription_context = Arc::clone(&context);
+    let transcriber = thread::Builder::new()
+        .name("speak2word-transcription-worker".into())
+        .spawn(move || {
+            let mut transcript = Vec::new();
+            while let Ok(message) = transcript_receiver.recv() {
+                match message {
+                    TranscriptMessage::Chunk { offset, samples } => {
+                        for segment in transcribe(&transcription_context, &samples, offset)? {
+                            let _ = transcript_app.emit("transcript-update", segment.clone());
+                            transcript.push(segment);
+                        }
+                    }
+                    TranscriptMessage::Stop => break,
+                }
+            }
+            Ok::<_, String>(transcript)
+        })
+        .map_err(|error| error.to_string())?;
+
+    loop {
+        match receiver.recv() {
+            Ok(AudioMessage::Samples(samples)) => {
+                for sample in &samples {
+                    writer
+                        .write_sample((sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+                        .map_err(|error| error.to_string())?;
+                }
+                pending.extend(samples);
+                while pending.len() >= LIVE_CHUNK_SAMPLES {
+                    let chunk: Vec<f32> = pending.drain(..LIVE_CHUNK_SAMPLES).collect();
+                    let offset = recorded_samples;
+                    recorded_samples += chunk.len();
+                    match transcript_sender.try_send(TranscriptMessage::Chunk {
+                        offset,
+                        samples: chunk,
+                    }) {
+                        Ok(()) => {}
+                        Err(mpsc::TrySendError::Full(TranscriptMessage::Chunk {
+                            offset,
+                            samples,
+                        })) => {
+                            skipped.push((offset, samples.len()));
+                            let _ = app.emit("transcription-lagging", ());
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                            return Err("Le moteur de transcription s’est arrêté.".into());
+                        }
+                        Err(mpsc::TrySendError::Full(TranscriptMessage::Stop)) => unreachable!(),
+                    }
+                }
+            }
+            Ok(AudioMessage::Stop) | Err(_) => break,
+        }
+    }
+
+    for sample in &pending {
+        writer
+            .write_sample((sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+            .map_err(|error| error.to_string())?;
+    }
+    if !pending.is_empty() {
+        let offset = recorded_samples;
+        recorded_samples += pending.len();
+        match transcript_sender.try_send(TranscriptMessage::Chunk {
+            offset,
+            samples: pending,
+        }) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(TranscriptMessage::Chunk { offset, samples })) => {
+                skipped.push((offset, samples.len()))
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                return Err("Le moteur de transcription s’est arrêté.".into());
+            }
+            Err(mpsc::TrySendError::Full(TranscriptMessage::Stop)) => unreachable!(),
+        }
+    }
+    writer.finalize().map_err(|error| error.to_string())?;
+    transcript_sender
+        .send(TranscriptMessage::Stop)
+        .map_err(|error| error.to_string())?;
+    let mut transcript = transcriber.join().map_err(|_| {
+        "Le moteur de transcription s’est arrêté de manière inattendue.".to_string()
+    })??;
+
+    for (offset, length) in skipped {
+        let _ = app.emit("transcription-catching-up", ());
+        let mut reader = hound::WavReader::open(&audio_path).map_err(|error| error.to_string())?;
+        reader
+            .seek(offset as u32)
+            .map_err(|error| error.to_string())?;
+        let samples: Vec<f32> = reader
+            .samples::<i16>()
+            .take(length)
+            .map(|sample| sample.map(|value| value as f32 / i16::MAX as f32))
+            .collect::<Result<_, _>>()
+            .map_err(|error| error.to_string())?;
+        for segment in transcribe(&context, &samples, offset)? {
+            let _ = app.emit("transcript-update", segment.clone());
+            transcript.push(segment);
+        }
+    }
+    transcript.sort_by(|a, b| a.start.total_cmp(&b.start));
+    match diarize(&app, &audio_path, &mut transcript) {
+        Ok(()) => {}
+        Err(error) => {
+            let _ = app.emit("diarization-warning", error);
+        }
+    }
+    write_docx(&docx_path, &transcript)?;
+    let _ = app.emit("transcript-finalized", transcript);
+    Ok(SessionResult {
+        audio_path: audio_path.to_string_lossy().into_owned(),
+        docx_path: docx_path.to_string_lossy().into_owned(),
+    })
+}
+
+#[tauri::command]
+fn start_recording(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let mut active = state.active.lock().map_err(|_| "État audio indisponible")?;
+    if active.is_some() {
+        return Err("Un enregistrement est déjà en cours.".into());
+    }
+    let context = load_whisper(&app, &state)?;
+    let root = session_dir(&app)?;
+    let (sender, receiver) = mpsc::channel();
+    let worker_app = app.clone();
+    let worker = thread::Builder::new()
+        .name("speak2word-audio-worker".into())
+        .spawn(move || run_audio_worker(receiver, worker_app, context, root))
+        .map_err(|error| error.to_string())?;
+    let stream = match spawn_capture_stream(sender.clone(), app.clone()) {
+        Ok(stream) => stream,
+        Err(error) => {
+            let _ = sender.send(AudioMessage::Stop);
+            let _ = worker.join();
+            return Err(error);
+        }
+    };
+    *active = Some(ActiveSession {
+        stream,
+        sender,
+        worker,
+    });
+    let _ = app.emit("recording-started", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_recording(state: State<'_, AppState>, app: AppHandle) -> Result<SessionResult, String> {
+    let active = state
+        .active
+        .lock()
+        .map_err(|_| "État audio indisponible")?
+        .take()
+        .ok_or_else(|| "Aucun enregistrement n’est en cours.".to_string())?;
+    drop(active.stream);
+    active
+        .sender
+        .send(AudioMessage::Stop)
+        .map_err(|error| error.to_string())?;
+    let result = active
+        .worker
+        .join()
+        .map_err(|_| "Le traitement audio s’est arrêté de manière inattendue.".to_string())??;
+    let _ = app.emit("recording-stopped", ());
+    Ok(result)
+}
+
+#[tauri::command]
+fn export_docx(path: String, segments: Vec<TranscriptSegment>) -> Result<(), String> {
+    write_docx(Path::new(&path), &segments)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .manage(AppState::default())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .invoke_handler(tauri::generate_handler![
+            start_recording,
+            stop_recording,
+            export_docx
+        ])
+        .run(tauri::generate_context!())
+        .expect("erreur au lancement de Speak2Word");
+}

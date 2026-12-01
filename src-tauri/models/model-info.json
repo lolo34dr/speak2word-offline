@@ -1,0 +1,8 @@
+{
+  "required_files": [
+    "ggml-base-q5_1.bin",
+    "sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx",
+    "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+  ],
+  "note": "Full model files are prepared by scripts/fetch-model.mjs and bundled into the Windows installer."
+}
