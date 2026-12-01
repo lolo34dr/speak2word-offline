@@ -1,7 +1,5 @@
 # speak2word-offline
 
-![Lines of Code: 0 · Lines of Comments: 0 · Repo Size: 0 KiB · Release Downloads: no assets · License: MIT](repo-metrics.svg)
-
 Speak to word, hors ligne.
 
 # Speak2Word
