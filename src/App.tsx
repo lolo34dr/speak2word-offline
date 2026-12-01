@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ask, save } from "@tauri-apps/plugin-dialog";
@@ -71,6 +71,36 @@ function MicrophoneScope({ active }: { active: boolean }) {
     </section>
   );
 }
+
+
+const TranscriptRow = memo(function TranscriptRow({ segment, controlsDisabled, editSegment, renameSpeaker }: {
+  segment: Segment;
+  controlsDisabled: boolean;
+  editSegment: (id: string, text: string) => void;
+  renameSpeaker: (oldName: string, newName: string) => void;
+}) {
+  return (
+                  <article className="segment">
+                    <div className="segment-meta">
+                      <input
+                        className="speaker-tag"
+                        aria-label="Nom du locuteur"
+                        value={segment.speaker}
+                        disabled={controlsDisabled}
+                        onChange={(event) => renameSpeaker(segment.speaker, event.target.value)}
+                      />
+                      <time>{fmt(segment.start)}</time>
+                    </div>
+                    <textarea
+                      aria-label={`Texte de ${segment.speaker}`}
+                      value={segment.text}
+                      disabled={controlsDisabled}
+                      onChange={(event) => editSegment(segment.id, event.target.value)}
+                      rows={Math.min(4, Math.max(1, Math.ceil(segment.text.length / 72)))}
+                    />
+                  </article>
+  );
+});
 
 export default function App() {
   const [recording, setRecording] = useState(false);
@@ -257,15 +287,15 @@ export default function App() {
     }
   }
 
-  function editSegment(id: string, text: string) {
+  const editSegment = useCallback((id: string, text: string) => {
     setSegments((all) => all.map((segment) => (segment.id === id ? { ...segment, text } : segment)));
-  }
+  }, []);
 
-  function renameSpeaker(oldName: string, newName: string) {
+  const renameSpeaker = useCallback((oldName: string, newName: string) => {
     setSegments((all) => all.map((segment) => (
       segment.speaker === oldName ? { ...segment, speaker: newName } : segment
     )));
-  }
+  }, []);
 
   const controlsDisabled = recording || starting || finalizing;
 
@@ -398,25 +428,7 @@ export default function App() {
             ) : (
               <div className="segments">
                 {segments.map((segment) => (
-                  <article className="segment" key={segment.id}>
-                    <div className="segment-meta">
-                      <input
-                        className="speaker-tag"
-                        aria-label="Nom du locuteur"
-                        value={segment.speaker}
-                        disabled={controlsDisabled}
-                        onChange={(event) => renameSpeaker(segment.speaker, event.target.value)}
-                      />
-                      <time>{fmt(segment.start)}</time>
-                    </div>
-                    <textarea
-                      aria-label={`Texte de ${segment.speaker}`}
-                      value={segment.text}
-                      disabled={controlsDisabled}
-                      onChange={(event) => editSegment(segment.id, event.target.value)}
-                      rows={Math.min(4, Math.max(1, Math.ceil(segment.text.length / 72)))}
-                    />
-                  </article>
+                  <TranscriptRow key={segment.id} segment={segment} controlsDisabled={controlsDisabled} editSegment={editSegment} renameSpeaker={renameSpeaker} />
                 ))}
                 {recording && <div className="partial-line"><span className="caret" /> écoute en cours…</div>}
               </div>

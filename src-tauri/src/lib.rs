@@ -23,7 +23,9 @@ use sherpa_onnx::{
     SpeakerEmbeddingExtractorConfig,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
 
 const SAMPLE_RATE: u32 = 16_000;
 const LIVE_CHUNK_SECONDS: usize = 6;
@@ -114,20 +116,31 @@ fn load_whisper(app: &AppHandle, state: &AppState) -> Result<Arc<WhisperContext>
     Ok(context)
 }
 
+fn transcription_threads() -> i32 {
+    thread::available_parallelism()
+        .map(|n| {
+            let cores = n.get();
+            if cores <= 2 {
+                cores as i32
+            } else {
+                (cores - 1).min(4) as i32
+            }
+        })
+        .unwrap_or(1)
+}
+
 fn transcribe(
-    context: &WhisperContext,
+    state: &mut WhisperState,
     samples: &[f32],
     offset_samples: usize,
 ) -> Result<Vec<TranscriptSegment>, String> {
-    if samples.len() < SAMPLE_RATE as usize / 2 {
+    // Only skip digital silence: quiet speech must still reach the decoder.
+    if samples.len() < SAMPLE_RATE as usize / 2 || samples.iter().all(|sample| *sample == 0.0) {
         return Ok(Vec::new());
     }
-    let mut state = context
-        .create_state()
-        .map_err(|error| format!("Erreur de préparation du moteur : {error}"))?;
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_language(Some("fr"));
-    params.set_n_threads(2);
+    params.set_n_threads(transcription_threads());
     params.set_no_context(true);
     params.set_print_progress(false);
     params.set_print_realtime(false);
@@ -627,7 +640,7 @@ fn run_audio_worker(
         sample_format: hound::SampleFormat::Int,
     };
     let mut writer = WavWriter::create(&audio_path, spec).map_err(|error| error.to_string())?;
-    let mut pending = Vec::<f32>::new();
+    let mut pending = Vec::<f32>::with_capacity(LIVE_CHUNK_SAMPLES * 2);
     let mut recorded_samples = 0usize;
     let mut skipped = Vec::<(usize, usize)>::new();
     let (transcript_sender, transcript_receiver) = mpsc::sync_channel(2);
@@ -636,11 +649,14 @@ fn run_audio_worker(
     let transcriber = thread::Builder::new()
         .name("speak2word-transcription-worker".into())
         .spawn(move || {
+            let mut state = transcription_context
+                .create_state()
+                .map_err(|error| error.to_string())?;
             let mut transcript = Vec::new();
             while let Ok(message) = transcript_receiver.recv() {
                 match message {
                     TranscriptMessage::Chunk { offset, samples } => {
-                        for segment in transcribe(&transcription_context, &samples, offset)? {
+                        for segment in transcribe(&mut state, &samples, offset)? {
                             let _ = transcript_app.emit("transcript-update", segment.clone());
                             transcript.push(segment);
                         }
@@ -688,11 +704,6 @@ fn run_audio_worker(
         }
     }
 
-    for sample in &pending {
-        writer
-            .write_sample((sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
-            .map_err(|error| error.to_string())?;
-    }
     if !pending.is_empty() {
         let offset = recorded_samples;
         recorded_samples += pending.len();
@@ -718,6 +729,11 @@ fn run_audio_worker(
         "Le moteur de transcription s’est arrêté de manière inattendue.".to_string()
     })??;
 
+    let mut catchup_state = if skipped.is_empty() {
+        None
+    } else {
+        Some(context.create_state().map_err(|error| error.to_string())?)
+    };
     for (offset, length) in skipped {
         let _ = app.emit("transcription-catching-up", ());
         let mut reader = hound::WavReader::open(&audio_path).map_err(|error| error.to_string())?;
@@ -730,7 +746,13 @@ fn run_audio_worker(
             .map(|sample| sample.map(|value| value as f32 / i16::MAX as f32))
             .collect::<Result<_, _>>()
             .map_err(|error| error.to_string())?;
-        for segment in transcribe(&context, &samples, offset)? {
+        for segment in transcribe(
+            catchup_state
+                .as_mut()
+                .expect("pending chunks have a decoder"),
+            &samples,
+            offset,
+        )? {
             let _ = app.emit("transcript-update", segment.clone());
             transcript.push(segment);
         }
@@ -750,8 +772,7 @@ fn run_audio_worker(
     })
 }
 
-#[tauri::command]
-fn start_recording(
+fn start_recording_impl(
     app: AppHandle,
     state: State<'_, AppState>,
     microphone_id: String,
@@ -825,8 +846,10 @@ fn start_recording(
     Ok(())
 }
 
-#[tauri::command]
-fn stop_recording(state: State<'_, AppState>, app: AppHandle) -> Result<SessionResult, String> {
+fn stop_recording_impl(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<SessionResult, String> {
     let active = state
         .active
         .lock()
@@ -867,8 +890,26 @@ fn stop_recording(state: State<'_, AppState>, app: AppHandle) -> Result<SessionR
 }
 
 #[tauri::command]
-fn export_docx(path: String, segments: Vec<TranscriptSegment>) -> Result<(), String> {
-    write_docx(Path::new(&path), &segments)
+async fn start_recording(app: AppHandle, microphone_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        start_recording_impl(app.clone(), app.state(), microphone_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn stop_recording(app: AppHandle) -> Result<SessionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || stop_recording_impl(app.state(), app.clone()))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn export_docx(path: String, segments: Vec<TranscriptSegment>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || write_docx(Path::new(&path), &segments))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
