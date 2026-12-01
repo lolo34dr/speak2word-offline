@@ -23,6 +23,30 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - run: npm ci
       - run: npm run prepare:model
+      - name: Preflight Windows package with diagnostics
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $logPath = Join-Path $env:RUNNER_TEMP "tauri-build.log"
+          npm run tauri build -- --bundles nsis --verbose 2>&1 | Tee-Object -FilePath $logPath
+          $exitCode = $LASTEXITCODE
+          if ($exitCode -ne 0) {
+            $reported = 0
+            foreach ($line in Get-Content $logPath) {
+              if ($line -match '(?i)(error(?:\[[^\]]+\])?:|failed|could not|cannot|not found|unable to|exception)') {
+                $message = $line.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+                Write-Output "::error title=Tauri package diagnostic::$message"
+                $reported++
+                if ($reported -ge 20) { break }
+              }
+            }
+            if ($reported -eq 0) {
+              Write-Output "::error title=Tauri package diagnostic::Build exited with code $exitCode."
+            }
+            exit $exitCode
+          }
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -37,4 +61,4 @@ jobs:
             L’enregistrement, la transcription, la diarisation et l’export fonctionnent hors ligne.
           releaseDraft: false
           prerelease: false
-          args: --bundles nsis
+          args: --bundles nsis --verbose
