@@ -51,7 +51,7 @@ struct MicrophoneInfo {
     is_default: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct MicrophoneMeter {
     rms: f32,
     peak: f32,
