@@ -27,6 +27,7 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
     "resources": ["models/*", "models/**/*", "../licenses/*"],
     "windows": {
       "bundleVCRuntime": true,
