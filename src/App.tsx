@@ -430,7 +430,7 @@ export default function App() {
       </section>
 
       <footer className="app-footer">
-        <span>Speak2Word <b>0.1.0</b></span>
+        <span>Speak2Word <b>0.1.1</b></span>
         <span>Conçu pour fonctionner hors ligne <i /></span>
       </footer>
     </main>

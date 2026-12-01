@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Speak2Word",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "fr.lolo34dr.speak2word",
   "build": {
     "beforeDevCommand": "npm run dev",
