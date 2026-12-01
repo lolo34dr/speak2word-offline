@@ -26,9 +26,15 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "createUpdaterArtifacts": true,
-    "resources": ["models/*", "models/**,
+    "resources": [
+      "models/*",
+      "models/**/*",
+      "../licenses/*"
+    ],
     "windows": {
       "bundleVCRuntime": true,
       "webviewInstallMode": {
@@ -37,7 +43,10 @@
       },
       "nsis": {
         "installMode": "currentUser",
-        "languages": ["French", "English"]
+        "languages": [
+          "French",
+          "English"
+        ]
       }
     },
     "icon": [
