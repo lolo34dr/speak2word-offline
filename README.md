@@ -49,4 +49,4 @@ La publication est déclenchée par un tag `v*` et créée dans GitHub Releases.
 
 ## État
 
-Le projet est en développement initial. La release publique n’est pas encore validée : le premier build Windows doit être exécuté sur Windows CI, les licences des modèles redistribués doivent être confirmées et les signatures doivent être configurées avant diffusion aux utilisateurs.
+Le CI GitHub passe le build de l’interface et `cargo check` sur Windows x64. L’installateur NSIS et son processus de mise à jour restent à générer et à vérifier. La publication attend le secret GitHub `TAURI_SIGNING_PRIVATE_KEY` et la confirmation des licences propres aux poids de diarisation redistribués.
