@@ -757,6 +757,7 @@ fn run_audio_worker(
             transcript.push(segment);
         }
     }
+    drop(catchup_state);
     transcript.sort_by(|a, b| a.start.total_cmp(&b.start));
     match diarize(&app, &audio_path, &mut transcript) {
         Ok(()) => {}
