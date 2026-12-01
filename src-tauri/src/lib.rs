@@ -50,7 +50,8 @@ enum TranscriptMessage {
 }
 
 struct ActiveSession {
-    stream: Stream,
+    capture_stop: mpsc::Sender<()>,
+    capture_worker: thread::JoinHandle<Result<(), String>>,
     sender: mpsc::Sender<AudioMessage>,
     worker: thread::JoinHandle<Result<SessionResult, String>>,
 }
@@ -436,6 +437,42 @@ fn spawn_capture_stream(
     Ok(stream)
 }
 
+fn spawn_capture_worker(
+    sender: mpsc::Sender<AudioMessage>,
+    app: AppHandle,
+) -> Result<(mpsc::Sender<()>, thread::JoinHandle<Result<(), String>>), String> {
+    let (stop_sender, stop_receiver) = mpsc::channel();
+    let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+    let worker = thread::Builder::new()
+        .name("speak2word-microphone-stream".into())
+        .spawn(move || {
+            let stream = match spawn_capture_stream(sender, app) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    let _ = ready_sender.send(Err(error.clone()));
+                    return Err(error);
+                }
+            };
+            let _ = ready_sender.send(Ok(()));
+            let _ = stop_receiver.recv();
+            drop(stream);
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?;
+
+    match ready_receiver.recv() {
+        Ok(Ok(())) => Ok((stop_sender, worker)),
+        Ok(Err(error)) => {
+            let _ = worker.join();
+            Err(error)
+        }
+        Err(_) => {
+            let _ = worker.join();
+            Err("Le flux du microphone s’est arrêté avant de démarrer.".into())
+        }
+    }
+}
+
 fn run_audio_worker(
     receiver: mpsc::Receiver<AudioMessage>,
     app: AppHandle,
@@ -588,8 +625,8 @@ fn start_recording(app: AppHandle, state: State<'_, AppState>) -> Result<(), Str
         .name("speak2word-audio-worker".into())
         .spawn(move || run_audio_worker(receiver, worker_app, context, root))
         .map_err(|error| error.to_string())?;
-    let stream = match spawn_capture_stream(sender.clone(), app.clone()) {
-        Ok(stream) => stream,
+    let (capture_stop, capture_worker) = match spawn_capture_worker(sender.clone(), app.clone()) {
+        Ok(capture) => capture,
         Err(error) => {
             let _ = sender.send(AudioMessage::Stop);
             let _ = worker.join();
@@ -597,7 +634,8 @@ fn start_recording(app: AppHandle, state: State<'_, AppState>) -> Result<(), Str
         }
     };
     *active = Some(ActiveSession {
-        stream,
+        capture_stop,
+        capture_worker,
         sender,
         worker,
     });
@@ -613,7 +651,14 @@ fn stop_recording(state: State<'_, AppState>, app: AppHandle) -> Result<SessionR
         .map_err(|_| "État audio indisponible")?
         .take()
         .ok_or_else(|| "Aucun enregistrement n’est en cours.".to_string())?;
-    drop(active.stream);
+    active
+        .capture_stop
+        .send(())
+        .map_err(|error| error.to_string())?;
+    active
+        .capture_worker
+        .join()
+        .map_err(|_| "Le flux du microphone s’est arrêté de manière inattendue.".to_string())??;
     active
         .sender
         .send(AudioMessage::Stop)
