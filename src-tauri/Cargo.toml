@@ -1,6 +1,6 @@
 [package]
 name = "speak2word"
-version = "0.1.1"
+version = "1.1.2"
 description = "Transcription vocale locale et hors ligne"
 authors = ["lolo34dr"]
 edition = "2024"

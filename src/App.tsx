@@ -7,7 +7,6 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import "./App.css";
 
 type Segment = { id: string; start: number; end: number; text: string; speaker: string };
-type LivePayload = { start: number; end: number; text: string; speaker?: string };
 type SessionResult = { audio_path: string; docx_path: string };
 type Microphone = { id: string; name: string; is_default: boolean };
 type MicrophoneMeter = { rms: number; peak: number; waveform: number[] };
@@ -104,10 +103,16 @@ const TranscriptRow = memo(function TranscriptRow({ segment, controlsDisabled, e
 
 export default function App() {
   const [recording, setRecording] = useState(false);
+  const [fastMode, setFastMode] = useState(true);
   const [starting, setStarting] = useState(false);
   const [finalizing, setFinalizing] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  const [processedSeconds, setProcessedSeconds] = useState(0);
   const [segments, setSegments] = useState<Segment[]>([]);
+  const [transcriptPage, setTranscriptPage] = useState<number | null>(null);
+  const pageCount = Math.max(1, Math.ceil(segments.length / 100));
+  const currentPage = Math.min(transcriptPage ?? pageCount - 1, pageCount - 1);
+  const visibleSegments = useMemo(() => segments.slice(currentPage * 100, (currentPage + 1) * 100), [segments, currentPage]);
   const [status, setStatus] = useState("Prêt à enregistrer");
   const [notice, setNotice] = useState("");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -118,7 +123,8 @@ export default function App() {
 
   useEffect(() => {
     if (!recording) return;
-    const timer = window.setInterval(() => setElapsed((value) => value + 1), 1000);
+    const started = performance.now();
+    const timer = window.setInterval(() => setElapsed(Math.floor((performance.now() - started) / 1000)), 1000);
     return () => window.clearInterval(timer);
   }, [recording]);
 
@@ -131,13 +137,11 @@ export default function App() {
       else cleanup.push(unlisten);
     };
 
-    void subscribe<LivePayload>("transcript-update", (item) => {
-      setSegments((existing) => [
-        ...existing,
-        { id: crypto.randomUUID(), start: item.start, end: item.end, text: item.text, speaker: item.speaker ?? "Locuteur 1" },
-      ]);
-      setStatus("Transcription en direct");
+    void subscribe<Segment[]>("transcript-batch", (items) => {
+      setSegments((existing) => [...existing, ...items]);
     });
+    void subscribe<number>("transcription-position", setProcessedSeconds);
+    void subscribe<string>("session-stage", setStatus);
     void subscribe<Segment[]>("transcript-finalized", (items) => setSegments(items));
     void subscribe<string>("diarization-warning", (error) => {
       setNotice(`Transcription terminée ; distinction des voix indisponible : ${error}`);
@@ -224,10 +228,12 @@ export default function App() {
     setStarting(true);
     setNotice("");
     setSegments([]);
+    setTranscriptPage(null);
     setElapsed(0);
+    setProcessedSeconds(0);
     setStatus("Ouverture du microphone et chargement du modèle…");
     try {
-      await invoke("start_recording", { microphoneId: selectedMicrophone });
+      await invoke("start_recording", { microphoneId: selectedMicrophone, fastMode });
       setRecording(true);
       setStatus("Enregistrement et transcription en cours");
     } catch (error) {
@@ -307,7 +313,7 @@ export default function App() {
           <div className="brand-copy"><strong>Speak2Word</strong><small>La parole, en texte.</small></div>
         </div>
         <div className="header-actions">
-          <button className="update-button" onClick={checkForUpdates} disabled={checkingUpdate}>
+          <button className="update-button" onClick={checkForUpdates} disabled={checkingUpdate || controlsDisabled}>
             {checkingUpdate ? "Vérification…" : "Mise à jour"}
           </button>
           <div className="local-badge"><span className="shield">✓</span> Traitement local <i /></div>
@@ -364,6 +370,17 @@ export default function App() {
             </div>
           </div>
 
+          <div className="transcription-mode">
+            <label htmlFor="transcription-mode">Priorité de transcription</label>
+            <select id="transcription-mode" value={fastMode ? "fast" : "precision"}
+              disabled={controlsDisabled} onChange={(event) => setFastMode(event.target.value === "fast")}>
+              <option value="fast">Rapide</option>
+              <option value="precision">Précision</option>
+            </select>
+            <small>{fastMode
+              ? "Limite les tentatives sur les passages difficiles. Peut être moins précis dans le bruit."
+              : "Autorise davantage de tentatives sur les passages difficiles. Le texte peut arriver plus tard."}</small>
+          </div>
           <MicrophoneScope active={recording} />
 
           <div className="record-summary">
@@ -392,6 +409,12 @@ export default function App() {
               </button>
             )}
           </div>
+          {(recording || finalizing) && <div className="processing-progress" role="status">
+            <span>Audio transcrit : {fmt(processedSeconds)}</span>
+            <span>{Math.max(0, Math.floor(elapsed - processedSeconds)) > 6
+              ? fmt(elapsed - processedSeconds) + " en attente"
+              : "Traitement en cours"}</span>
+          </div>}
           <div className="privacy-note"><span>●</span> Audio enregistré sur cet appareil</div>
 
           <div className="session-stats">
@@ -427,13 +450,19 @@ export default function App() {
               </div>
             ) : (
               <div className="segments">
-                {segments.map((segment) => (
+                {visibleSegments.map((segment) => (
                   <TranscriptRow key={segment.id} segment={segment} controlsDisabled={controlsDisabled} editSegment={editSegment} renameSpeaker={renameSpeaker} />
                 ))}
                 {recording && <div className="partial-line"><span className="caret" /> écoute en cours…</div>}
               </div>
             )}
           </div>
+          {pageCount > 1 && <nav className="transcript-pages" aria-label="Pages de transcription">
+            <button disabled={currentPage === 0} onClick={() => setTranscriptPage(currentPage - 1)}>← Précédent</button>
+            <span>Page {currentPage + 1} / {pageCount}</span>
+            <button disabled={currentPage === pageCount - 1} onClick={() => setTranscriptPage(currentPage + 1)}>Suivant →</button>
+            <button onClick={() => setTranscriptPage(null)} disabled={transcriptPage === null}>Suivre le direct</button>
+          </nav>}
           <footer className="transcript-footer">
             <span><i className="lock-icon">●</i> Aucun envoi vers Internet</span>
             <span>{segments.length} prise{segments.length > 1 ? "s" : ""} de parole</span>
@@ -442,7 +471,7 @@ export default function App() {
       </section>
 
       <footer className="app-footer">
-        <span>Speak2Word <b>0.1.1</b></span>
+        <span>Speak2Word <b>1.1.2</b></span>
         <span>Conçu pour fonctionner hors ligne <i /></span>
       </footer>
     </main>

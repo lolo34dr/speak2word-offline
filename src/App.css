@@ -345,3 +345,15 @@ button { -webkit-tap-highlight-color: transparent; }
   .empty-state { min-height: 300px; }
   .app-footer { flex-wrap: wrap; }
 }
+
+.transcript-pages { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px; padding: 12px; }
+.transcript-pages button { padding: 8px 12px; border: 1px solid #d5ddd9; border-radius: 8px; background: #fff; cursor: pointer; }
+.transcript-pages button:disabled { opacity: .45; cursor: default; }
+
+.processing-progress { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 10px 0; font-size: 12px; color: #53665e; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
+
+.transcription-mode { display: grid; gap: 7px; margin-bottom: 18px; }
+.transcription-mode label { font-size: 13px; font-weight: 600; }
+.transcription-mode select { padding: 10px; border: 1px solid #d5ddd9; border-radius: 8px; background: white; font: inherit; }
+.transcription-mode small { color: #53665e; line-height: 1.5; }

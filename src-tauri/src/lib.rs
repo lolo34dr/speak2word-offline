@@ -1,4 +1,5 @@
 use std::{
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -66,7 +67,7 @@ enum AudioMessage {
 }
 
 enum TranscriptMessage {
-    Chunk { offset: usize, samples: Vec<f32> },
+    Chunk { offset: usize, length: usize },
     Stop,
 }
 
@@ -133,6 +134,7 @@ fn transcribe(
     state: &mut WhisperState,
     samples: &[f32],
     offset_samples: usize,
+    fast_mode: bool,
 ) -> Result<Vec<TranscriptSegment>, String> {
     // Only skip digital silence: quiet speech must still reach the decoder.
     if samples.len() < SAMPLE_RATE as usize / 2 || samples.iter().all(|sample| *sample == 0.0) {
@@ -140,6 +142,11 @@ fn transcribe(
     }
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_language(Some("fr"));
+    // A zero increment disables expensive temperature fallback passes.
+    // Keep Whisper defaults in precision mode for difficult recordings.
+    if fast_mode {
+        params.set_temperature_inc(0.0);
+    }
     params.set_n_threads(transcription_threads());
     params.set_no_context(true);
     params.set_print_progress(false);
@@ -365,8 +372,7 @@ fn downsample<T>(
     output
 }
 
-#[tauri::command]
-fn list_microphones() -> Result<Vec<MicrophoneInfo>, String> {
+fn list_microphones_impl() -> Result<Vec<MicrophoneInfo>, String> {
     let host = cpal::default_host();
     let devices = host
         .input_devices()
@@ -630,6 +636,7 @@ fn run_audio_worker(
     app: AppHandle,
     context: Arc<WhisperContext>,
     root: PathBuf,
+    fast_mode: bool,
 ) -> Result<SessionResult, String> {
     let audio_path = root.join("enregistrement.wav");
     let docx_path = root.join("transcription.docx");
@@ -640,10 +647,12 @@ fn run_audio_worker(
         sample_format: hound::SampleFormat::Int,
     };
     let mut writer = WavWriter::create(&audio_path, spec).map_err(|error| error.to_string())?;
-    let mut pending = Vec::<f32>::with_capacity(LIVE_CHUNK_SAMPLES * 2);
+    let mut pending = 0usize;
     let mut recorded_samples = 0usize;
-    let mut skipped = Vec::<(usize, usize)>::new();
-    let (transcript_sender, transcript_receiver) = mpsc::sync_channel(2);
+    // Queue only file ranges, never full audio buffers. The worker catches up during capture.
+    let (transcript_sender, transcript_receiver) = mpsc::channel();
+    let transcription_audio = audio_path.clone();
+    let journal_path = root.join("transcription-partielle.jsonl");
     let transcript_app = app.clone();
     let transcription_context = Arc::clone(&context);
     let transcriber = thread::Builder::new()
@@ -652,14 +661,36 @@ fn run_audio_worker(
             let mut state = transcription_context
                 .create_state()
                 .map_err(|error| error.to_string())?;
+            let mut journal = BufWriter::new(std::fs::File::create(journal_path).map_err(|error| error.to_string())?);
             let mut transcript = Vec::new();
             while let Ok(message) = transcript_receiver.recv() {
                 match message {
-                    TranscriptMessage::Chunk { offset, samples } => {
-                        for segment in transcribe(&mut state, &samples, offset)? {
-                            let _ = transcript_app.emit("transcript-update", segment.clone());
-                            transcript.push(segment);
+                    TranscriptMessage::Chunk { offset, length } => {
+                        let mut reader = hound::WavReader::open(&transcription_audio)
+                            .map_err(|error| error.to_string())?;
+                        reader
+                            .seek(u32::try_from(offset).map_err(|_| "Enregistrement trop long")?)
+                            .map_err(|error| error.to_string())?;
+                        let samples = reader
+                            .samples::<i16>()
+                            .take(length)
+                            .map(|sample| sample.map(|value| value as f32 / i16::MAX as f32))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|error| error.to_string())?;
+                        if samples.len() != length {
+                            return Err("Lecture audio incomplète : l’enregistrement reste disponible sur disque.".into());
                         }
+                        let segments = transcribe(&mut state, &samples, offset, fast_mode)?;
+                        for segment in &segments {
+                            serde_json::to_writer(&mut journal, segment).map_err(|error| error.to_string())?;
+                            journal.write_all(b"\n").map_err(|error| error.to_string())?;
+                        }
+                        journal.flush().map_err(|error| error.to_string())?;
+                        if !segments.is_empty() {
+                            let _ = transcript_app.emit("transcript-batch", &segments);
+                            transcript.extend(segments);
+                        }
+                        let _ = transcript_app.emit("transcription-position", (offset + length) as f64 / SAMPLE_RATE as f64);
                     }
                     TranscriptMessage::Stop => break,
                 }
@@ -676,52 +707,33 @@ fn run_audio_worker(
                         .write_sample((sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
                         .map_err(|error| error.to_string())?;
                 }
-                pending.extend(samples);
-                while pending.len() >= LIVE_CHUNK_SAMPLES {
-                    let chunk: Vec<f32> = pending.drain(..LIVE_CHUNK_SAMPLES).collect();
+                pending += samples.len();
+                while pending >= LIVE_CHUNK_SAMPLES {
+                    pending -= LIVE_CHUNK_SAMPLES;
                     let offset = recorded_samples;
-                    recorded_samples += chunk.len();
-                    match transcript_sender.try_send(TranscriptMessage::Chunk {
-                        offset,
-                        samples: chunk,
-                    }) {
-                        Ok(()) => {}
-                        Err(mpsc::TrySendError::Full(TranscriptMessage::Chunk {
+                    recorded_samples += LIVE_CHUNK_SAMPLES;
+                    writer.flush().map_err(|error| error.to_string())?;
+                    transcript_sender
+                        .send(TranscriptMessage::Chunk {
                             offset,
-                            samples,
-                        })) => {
-                            skipped.push((offset, samples.len()));
-                            let _ = app.emit("transcription-lagging", ());
-                        }
-                        Err(mpsc::TrySendError::Disconnected(_)) => {
-                            return Err("Le moteur de transcription s’est arrêté.".into());
-                        }
-                        Err(mpsc::TrySendError::Full(TranscriptMessage::Stop)) => unreachable!(),
-                    }
+                            length: LIVE_CHUNK_SAMPLES,
+                        })
+                        .map_err(|_| "Le moteur de transcription s’est arrêté.".to_string())?;
                 }
             }
             Ok(AudioMessage::Stop) | Err(_) => break,
         }
     }
 
-    if !pending.is_empty() {
-        let offset = recorded_samples;
-        recorded_samples += pending.len();
-        match transcript_sender.try_send(TranscriptMessage::Chunk {
-            offset,
-            samples: pending,
-        }) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(TranscriptMessage::Chunk { offset, samples })) => {
-                skipped.push((offset, samples.len()))
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => {
-                return Err("Le moteur de transcription s’est arrêté.".into());
-            }
-            Err(mpsc::TrySendError::Full(TranscriptMessage::Stop)) => unreachable!(),
-        }
-    }
     writer.finalize().map_err(|error| error.to_string())?;
+    if pending > 0 {
+        transcript_sender
+            .send(TranscriptMessage::Chunk {
+                offset: recorded_samples,
+                length: pending,
+            })
+            .map_err(|error| error.to_string())?;
+    }
     transcript_sender
         .send(TranscriptMessage::Stop)
         .map_err(|error| error.to_string())?;
@@ -729,42 +741,19 @@ fn run_audio_worker(
         "Le moteur de transcription s’est arrêté de manière inattendue.".to_string()
     })??;
 
-    let mut catchup_state = if skipped.is_empty() {
-        None
-    } else {
-        Some(context.create_state().map_err(|error| error.to_string())?)
-    };
-    for (offset, length) in skipped {
-        let _ = app.emit("transcription-catching-up", ());
-        let mut reader = hound::WavReader::open(&audio_path).map_err(|error| error.to_string())?;
-        reader
-            .seek(offset as u32)
-            .map_err(|error| error.to_string())?;
-        let samples: Vec<f32> = reader
-            .samples::<i16>()
-            .take(length)
-            .map(|sample| sample.map(|value| value as f32 / i16::MAX as f32))
-            .collect::<Result<_, _>>()
-            .map_err(|error| error.to_string())?;
-        for segment in transcribe(
-            catchup_state
-                .as_mut()
-                .expect("pending chunks have a decoder"),
-            &samples,
-            offset,
-        )? {
-            let _ = app.emit("transcript-update", segment.clone());
-            transcript.push(segment);
-        }
-    }
-    drop(catchup_state);
     transcript.sort_by(|a, b| a.start.total_cmp(&b.start));
-    match diarize(&app, &audio_path, &mut transcript) {
+    let _ = app.emit("session-stage", "Distinction des voix…");
+    match if transcript.is_empty() {
+        Ok(())
+    } else {
+        diarize(&app, &audio_path, &mut transcript)
+    } {
         Ok(()) => {}
         Err(error) => {
             let _ = app.emit("diarization-warning", error);
         }
     }
+    let _ = app.emit("session-stage", "Création du document Word…");
     write_docx(&docx_path, &transcript)?;
     let _ = app.emit("transcript-finalized", transcript);
     Ok(SessionResult {
@@ -777,6 +766,7 @@ fn start_recording_impl(
     app: AppHandle,
     state: State<'_, AppState>,
     microphone_id: String,
+    fast_mode: bool,
 ) -> Result<(), String> {
     let mut active = state.active.lock().map_err(|_| "État audio indisponible")?;
     if active.is_some() {
@@ -814,7 +804,7 @@ fn start_recording_impl(
     let worker = thread::Builder::new()
         .name("speak2word-audio-worker".into())
         .spawn(move || {
-            let outcome = run_audio_worker(receiver, worker_app.clone(), context, root);
+            let outcome = run_audio_worker(receiver, worker_app.clone(), context, root, fast_mode);
             match &outcome {
                 Ok(result) => {
                     let _ = worker_app.emit("session-finalized", result.clone());
@@ -891,9 +881,25 @@ fn stop_recording_impl(
 }
 
 #[tauri::command]
-async fn start_recording(app: AppHandle, microphone_id: String) -> Result<(), String> {
+async fn list_microphones() -> Result<Vec<MicrophoneInfo>, String> {
+    tauri::async_runtime::spawn_blocking(list_microphones_impl)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn start_recording(
+    app: AppHandle,
+    microphone_id: String,
+    fast_mode: Option<bool>,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        start_recording_impl(app.clone(), app.state(), microphone_id)
+        start_recording_impl(
+            app.clone(),
+            app.state(),
+            microphone_id,
+            fast_mode.unwrap_or(true),
+        )
     })
     .await
     .map_err(|error| error.to_string())?
