@@ -47,4 +47,6 @@ La publication est déclenchée par un tag `v*` et créée dans GitHub Releases.
 
 ## État
 
-Le CI GitHub passe le build de l’interface et `cargo check` sur Windows x64. L’installateur NSIS et son processus de mise à jour restent à générer et à vérifier. La publication attend le secret GitHub `TAURI_SIGNING_PRIVATE_KEY` et la confirmation des licences propres aux poids de diarisation redistribués.
+La version `v0.1.0` est publiée dans les [GitHub Releases](https://github.com/lolo34dr/speak2word-offline/releases/tag/v0.1.0). Le workflow Windows x64 a généré l’installateur NSIS et les artefacts signés de l’updater (`latest.json` et `.sig`). Le test d’une mise à jour depuis une version déjà installée reste à effectuer.
+
+L’application publiée cible Windows 64 bits. Elle a été construite sans GPU dédié, mais ses performances sur les PC scolaires les moins puissants restent à valider sur du matériel réel. La vérification des licences applicables aux poids du modèle de diarisation reste également à effectuer avant les prochaines redistributions.
