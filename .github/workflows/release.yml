@@ -35,7 +35,7 @@ jobs:
           if ($exitCode -ne 0) {
             $reported = 0
             foreach ($line in Get-Content $logPath) {
-              if ($line -match '(?i)(error(?:\[[^\]]+\])?:|failed|could not|cannot|not found|unable to|exception)') {
+              if ($line -match '(?i)(error|failed|could not|cannot|not found|unable to|exception|LNK\d+|already defined|multiply defined|multiple definition|duplicate)') {
                 $message = $line.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
                 Write-Output "::error title=Tauri package diagnostic::$message"
                 $reported++
